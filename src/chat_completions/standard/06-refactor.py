@@ -1,0 +1,257 @@
+"""
+Shows a non-streaming Chat Completions request with refactored helper functions.
+Keeps the configuration and retry behavior from the previous example while
+reducing repeated response handling and error handling code.
+"""
+
+from dataclasses import dataclass
+import logging
+import random
+import sys
+import time
+
+import openai
+from openai import OpenAI
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ChatCompletionConfig:
+    model: str = "gpt-5.4"
+    developer_message: str = "Answer clearly and briefly."
+    example_prompt: str = "Tell me about DNS in one sentence"
+    timeout_seconds: float = 30.0
+    max_attempts: int = 4
+    base_delay_seconds: float = 0.5
+    max_delay_seconds: float = 8.0
+    retryable_status_codes: frozenset[int] = frozenset({408, 409, 429})
+    sdk_max_retries: int = 0
+    log_level: int = logging.INFO
+    log_format: str = "%(asctime)s %(levelname)s %(message)s"
+    log_date_format: str = "%Y-%m-%d %H:%M:%S"
+
+    def validate(self):
+        if not self.model:
+            raise ValueError("model must not be empty")
+        if not self.developer_message:
+            raise ValueError("developer_message must not be empty")
+        if not self.example_prompt:
+            raise ValueError("example_prompt must not be empty")
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive")
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if self.base_delay_seconds < 0:
+            raise ValueError("base_delay_seconds must be non-negative")
+        if self.max_delay_seconds < 0:
+            raise ValueError("max_delay_seconds must be non-negative")
+        if self.sdk_max_retries < 0:
+            raise ValueError("sdk_max_retries must be non-negative")
+        if not self.retryable_status_codes:
+            raise ValueError("retryable_status_codes must not be empty")
+        if not self.log_format:
+            raise ValueError("log_format must not be empty")
+        if not self.log_date_format:
+            raise ValueError("log_date_format must not be empty")
+
+
+def configure_logging(config):
+    logging.basicConfig(
+        level=config.log_level,
+        format=config.log_format,
+        datefmt=config.log_date_format,
+    )
+
+
+def format_usage_for_log(usage):
+    if usage is None:
+        return "usage=None"
+
+    usage_fields = []
+
+    for key, value in usage.model_dump().items():
+        if isinstance(value, dict):
+            for nested_key, nested_value in value.items():
+                usage_fields.append(f"usage_{key}_{nested_key}={nested_value}")
+        else:
+            usage_fields.append(f"usage_{key}={value}")
+
+    return " ".join(usage_fields)
+
+
+def log_openai_error(message, exc):
+    logger.error(
+        "%s error_type=%s status=%s request_id=%s",
+        message,
+        type(exc).__name__,
+        getattr(exc, "status_code", None),
+        getattr(exc, "request_id", None),
+    )
+
+
+def raise_openai_error(message, exc):
+    log_openai_error(message, exc)
+    raise RuntimeError(
+        f"{message} status={getattr(exc, 'status_code', None)}, "
+        f"request_id={getattr(exc, 'request_id', None)}"
+    ) from exc
+
+
+def is_retryable_error(exc, config):
+    if isinstance(exc, openai.APIConnectionError):
+        return True
+
+    if isinstance(exc, openai.APIStatusError):
+        return (
+            exc.status_code in config.retryable_status_codes or exc.status_code >= 500
+        )
+
+    return False
+
+
+def backoff_delay_seconds(attempt, base_delay_seconds, max_delay_seconds):
+    exponential_delay = base_delay_seconds * (2 ** (attempt - 1))
+    capped_delay = min(exponential_delay, max_delay_seconds)
+    return random.uniform(0, capped_delay)
+
+
+def chat_completion_messages(config, prompt):
+    return [
+        {
+            "role": "developer",
+            "content": config.developer_message,
+        },
+        {"role": "user", "content": prompt},
+    ]
+
+
+def summarize_response(response, start, attempt):
+    content = response.choices[0].message.content or ""
+    finish_reason = response.choices[0].finish_reason
+    total_latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+    logger.info(
+        (
+            "Chat completion received id=%s request_id=%s model=%s "
+            "created=%s finish_reason=%s latency_ms=%s content_length=%s "
+            "attempt_count=%s %s"
+        ),
+        response.id,
+        response._request_id,
+        response.model,
+        response.created,
+        finish_reason,
+        total_latency_ms,
+        len(content),
+        attempt,
+        format_usage_for_log(response.usage),
+    )
+
+    return {
+        "content": content,
+    }
+
+
+class OpenAIClient:
+    def __init__(self, config=None):
+        self.config = config or ChatCompletionConfig()
+        self.config.validate()
+        self.client = OpenAI(
+            max_retries=self.config.sdk_max_retries,
+            timeout=self.config.timeout_seconds,
+        )
+        logger.info(
+            (
+                "Using OpenAI client configuration model=%s max_attempts=%s "
+                "base_delay_seconds=%s max_delay_seconds=%s timeout_seconds=%s "
+                "sdk_max_retries=%s"
+            ),
+            self.config.model,
+            self.config.max_attempts,
+            self.config.base_delay_seconds,
+            self.config.max_delay_seconds,
+            self.config.timeout_seconds,
+            self.config.sdk_max_retries,
+        )
+
+    def create_completion(self, prompt):
+        start = time.perf_counter()
+        logger.info(
+            "Sending chat completion request model=%s prompt_length=%s",
+            self.config.model,
+            len(prompt),
+        )
+
+        for attempt in range(1, self.config.max_attempts + 1):
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.config.model,
+                    messages=chat_completion_messages(self.config, prompt),
+                )
+                return summarize_response(response, start, attempt)
+
+            except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
+                raise_openai_error("Authentication or permission issue", exc)
+            except (openai.BadRequestError, openai.UnprocessableEntityError) as exc:
+                raise_openai_error("Malformed request", exc)
+            except openai.NotFoundError as exc:
+                raise_openai_error("Resource not found", exc)
+            except openai.APIError as exc:
+                self.handle_retryable_error(exc, attempt)
+
+    def handle_retryable_error(self, exc, attempt):
+        if not is_retryable_error(exc, self.config):
+            raise_openai_error("Non-retryable OpenAI API error", exc)
+
+        if attempt == self.config.max_attempts:
+            logger.error(
+                (
+                    "OpenAI API retry attempts exhausted error_type=%s "
+                    "status=%s request_id=%s attempts=%s"
+                ),
+                type(exc).__name__,
+                getattr(exc, "status_code", None),
+                getattr(exc, "request_id", None),
+                attempt,
+            )
+            raise RuntimeError(
+                f"Retryable OpenAI API error after {attempt} attempts: {exc}"
+            ) from exc
+
+        delay_seconds = backoff_delay_seconds(
+            attempt,
+            self.config.base_delay_seconds,
+            self.config.max_delay_seconds,
+        )
+
+        logger.warning(
+            (
+                "Retryable OpenAI API error error_type=%s status=%s "
+                "request_id=%s attempt=%s max_attempts=%s delay_seconds=%s"
+            ),
+            type(exc).__name__,
+            getattr(exc, "status_code", None),
+            getattr(exc, "request_id", None),
+            attempt,
+            self.config.max_attempts,
+            round(delay_seconds, 2),
+        )
+
+        time.sleep(delay_seconds)
+
+
+def main():
+    config = ChatCompletionConfig()
+    configure_logging(config)
+    response = OpenAIClient(config).create_completion(config.example_prompt)
+    print(response)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as exc:
+        print(f"Request failed: {exc}", file=sys.stderr)
+        raise SystemExit(1)
